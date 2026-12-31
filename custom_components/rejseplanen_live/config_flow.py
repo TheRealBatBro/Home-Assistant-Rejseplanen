@@ -206,9 +206,17 @@ class RejseplanenConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             key = user_input[CONF_API_KEY].strip()
             if not (error := await self._validate(key)):
-                return self.async_update_reload_and_abort(
-                    self._get_reauth_entry(), data_updates={CONF_API_KEY: key}
+                entry = self._get_reauth_entry()
+                # A loaded entry reloads itself through its update listener. Without one
+                # (setup failed on the old key), or with the same key again, ask for it here.
+                # Look before updating: the reload starts at once and removes the listener.
+                has_listener = bool(entry.update_listeners)
+                changed = self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_API_KEY: key}
                 )
+                if not (changed and has_listener):
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                return self.async_abort(reason="reauth_successful")
             errors["base"] = error
         return self.async_show_form(
             step_id="reauth_confirm",

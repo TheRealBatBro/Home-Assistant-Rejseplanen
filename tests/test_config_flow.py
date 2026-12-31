@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from custom_components.rejseplanen_live.const import CONF_API_KEY, DOMAIN
-from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER
+from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
 
 from .conftest import API_KEY, AUTH_ERROR, calls, mock_api
@@ -34,14 +36,41 @@ async def test_duplicate_key(hass, aioclient_mock, setup_integration):
     assert result["reason"] == "already_configured"
 
 
-async def test_reauth(hass, aioclient_mock, setup_integration):
-    entry = setup_integration
+async def _reauth(hass, entry, key):
+    """Finish a reauth flow and return how many times the entry was reloaded."""
     result = await entry.start_reauth_flow(hass)
-    mock_api(aioclient_mock)
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_API_KEY: "new-key"})
+    with patch.object(
+        hass.config_entries, "async_reload", wraps=hass.config_entries.async_reload
+    ) as reload:
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_API_KEY: key})
+        await hass.async_block_till_done()
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
-    assert entry.data[CONF_API_KEY] == "new-key"
+    assert entry.data[CONF_API_KEY] == key
+    assert entry.state is ConfigEntryState.LOADED
+    return reload.call_count
+
+
+async def test_reauth(hass, aioclient_mock, setup_integration, caplog):
+    mock_api(aioclient_mock)
+    assert await _reauth(hass, setup_integration, "new-key") == 1
+    assert setup_integration.runtime_data.client._api_key == "new-key"
+    assert "has an update listener" not in caplog.text
+
+
+async def test_reauth_same_key(hass, aioclient_mock, setup_integration):
+    mock_api(aioclient_mock)
+    assert await _reauth(hass, setup_integration, API_KEY) == 1
+
+
+async def test_reauth_after_failed_setup(hass, aioclient_mock, config_entry):
+    """No update listener exists here, so the flow itself has to start the entry."""
+    mock_api(aioclient_mock, board=AUTH_ERROR, trips=AUTH_ERROR, status=400)
+    config_entry.add_to_hass(hass)
+    assert not await hass.config_entries.async_setup(config_entry.entry_id)
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    mock_api(aioclient_mock)
+    assert await _reauth(hass, config_entry, "new-key") == 1
 
 
 async def test_options(hass, setup_integration):
